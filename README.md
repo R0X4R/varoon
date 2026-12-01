@@ -5,16 +5,14 @@ A fast CLI tool for detecting reflected query parameters and unfiltered special 
 ## Features
 
 - Reads URLs from `stdin` and scans them concurrently (up to 50 concurrent requests).
-- Checks HTML responses while skipping redirects and flagging unreachable or `5xx` links.
+- Follows HTTP redirects and inspects the final HTML response while flagging unreachable or `5xx` links.
 - Verifies parameter reflection and tests for 12 unfiltered characters: `"`, `<`, `>`, `$`, `|`, `(`, `)`, `` ` ``, `:`, `;`, `{`, `}`.
 
 ## Installation
 
-### Using Cargo
+### Pre-built Binaries
 
-```bash
-cargo install varoon
-```
+Download the latest archive for Linux, macOS, or Windows from [GitHub Releases](https://github.com/R0X4R/varoon/releases), extract it, and place the `varoon` binary on your `PATH`.
 
 ### From Source
 

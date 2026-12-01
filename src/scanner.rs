@@ -4,48 +4,48 @@ use url::Url;
 use crate::config::{DANGEROUS_CHARS, REQUEST_TIMEOUT, USER_AGENT};
 use crate::output::{print_finding, print_unreachable};
 
-/// Builds the shared HTTP client with the configured User-Agent.
+/// Builds the shared HTTP client with the configured User-Agent and cookie store.
 pub fn build_client() -> Result<Client, reqwest::Error> {
-    Client::builder().user_agent(USER_AGENT).build()
+    Client::builder()
+        .user_agent(USER_AGENT)
+        .cookie_store(true)
+        .build()
 }
 
-/// Returns a cloned URL with `suffix` appended to the first matching query parameter `param`.
+/// Returns a cloned URL with `suffix` appended to the first matching query parameter `param`,
+/// along with the modified pair index and its complete new value.
 /// Returns `None` if `param` is not present in the URL's query string.
-pub(crate) fn append_param_suffix(url: &Url, param: &str, suffix: &str) -> Option<Url> {
+pub(crate) fn append_param_suffix(
+    url: &Url,
+    param: &str,
+    suffix: &str,
+) -> Option<(Url, usize, String)> {
     let mut new_url = url.clone();
-    let mut found = false;
+    let mut modified = None;
 
     let mut pairs: Vec<(String, String)> = new_url
         .query_pairs()
         .map(|(k, v)| (k.into_owned(), v.into_owned()))
         .collect();
 
-    for (k, v) in &mut pairs {
+    for (idx, (k, v)) in pairs.iter_mut().enumerate() {
         if k == param {
             v.push_str(suffix);
-            found = true;
+            modified = Some((idx, v.clone()));
             break;
         }
     }
 
-    if !found {
-        return None;
-    }
-
+    let (modified_idx, modified_value) = modified?;
     new_url.query_pairs_mut().clear().extend_pairs(pairs);
-    Some(new_url)
+    Some((new_url, modified_idx, modified_value))
 }
 
-/// Checks if any query parameter values are reflected in the HTML response body.
-pub async fn check_reflected(
+async fn fetch_html_body(
     client: &Client,
+    url: &Url,
     url_str: &str,
-) -> Result<Vec<String>, reqwest::Error> {
-    let mut reflected_params = Vec::new();
-    let Ok(url) = Url::parse(url_str) else {
-        return Ok(reflected_params); // Skip invalid URLs silently
-    };
-
+) -> Result<Option<String>, reqwest::Error> {
     let Ok(response) = client
         .get(url.clone())
         .timeout(REQUEST_TIMEOUT)
@@ -53,18 +53,18 @@ pub async fn check_reflected(
         .await
     else {
         print_unreachable(url_str);
-        return Ok(reflected_params);
+        return Ok(None);
     };
 
     // Treat 5xx server errors as unreachable
     if response.status().is_server_error() {
         print_unreachable(url_str);
-        return Ok(reflected_params);
+        return Ok(None);
     }
 
-    // Skip redirects
+    // Skip redirects if redirect limit is not followed or response is still 3xx
     if response.status().is_redirection() {
-        return Ok(reflected_params);
+        return Ok(None);
     }
 
     // Check if the response is HTML
@@ -74,21 +74,53 @@ pub async fn check_reflected(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     if !content_type.contains("html") {
-        return Ok(reflected_params);
+        return Ok(None);
     }
 
     let Ok(body) = response.text().await else {
-        return Ok(reflected_params);
+        return Ok(None);
     };
 
-    // Check reflection for each query parameter
-    for (key, value) in url.query_pairs() {
-        if body.contains(value.as_ref()) {
-            reflected_params.push(key.into_owned());
-        }
+    Ok(Some(body))
+}
+
+pub(crate) fn match_reflected_params(
+    url: &Url,
+    body: &str,
+    target: Option<(usize, &str)>,
+) -> Vec<String> {
+    if let Some((target_idx, expected_value)) = target {
+        return url
+            .query_pairs()
+            .enumerate()
+            .find(|(idx, _)| *idx == target_idx)
+            .filter(|(_, (_, value))| {
+                value.as_ref() == expected_value && body.contains(expected_value)
+            })
+            .map(|(_, (key, _))| vec![key.into_owned()])
+            .unwrap_or_default();
     }
 
-    Ok(reflected_params)
+    url.query_pairs()
+        .filter(|(_, value)| body.contains(value.as_ref()))
+        .map(|(key, _)| key.into_owned())
+        .collect()
+}
+
+/// Checks if any query parameter values are reflected in the HTML response body.
+pub async fn check_reflected(
+    client: &Client,
+    url_str: &str,
+) -> Result<Vec<String>, reqwest::Error> {
+    let Ok(url) = Url::parse(url_str) else {
+        return Ok(Vec::new()); // Skip invalid URLs silently
+    };
+
+    let Some(body) = fetch_html_body(client, &url, url_str).await? else {
+        return Ok(Vec::new());
+    };
+
+    Ok(match_reflected_params(&url, &body, None))
 }
 
 /// Checks if appending a suffix to a query parameter value is reflected.
@@ -98,12 +130,16 @@ pub async fn check_append(
     param: &str,
     suffix: &str,
 ) -> Result<bool, reqwest::Error> {
-    let Some(new_url) = append_param_suffix(url, param, suffix) else {
+    let Some((new_url, modified_idx, expected_value)) = append_param_suffix(url, param, suffix)
+    else {
         return Ok(false);
     };
 
-    let reflected = check_reflected(client, new_url.as_str()).await?;
-    Ok(reflected.iter().any(|p| p == param))
+    let Some(body) = fetch_html_body(client, &new_url, new_url.as_str()).await? else {
+        return Ok(false);
+    };
+
+    Ok(!match_reflected_params(&new_url, &body, Some((modified_idx, &expected_value))).is_empty())
 }
 
 /// Processes a single URL to find reflected and unfiltered parameters.
@@ -155,22 +191,42 @@ pub async fn process_url(client: &Client, url_str: String) {
 
 #[cfg(test)]
 mod tests {
-    use super::append_param_suffix;
+    use super::{append_param_suffix, match_reflected_params};
     use url::Url;
 
     #[test]
     fn appends_suffix_to_target_parameter() {
         let url = Url::parse("https://example.com/search?q=hello&page=1").unwrap();
-        let updated = append_param_suffix(&url, "q", "test1234").unwrap();
+        let (updated, idx, value) = append_param_suffix(&url, "q", "test1234").unwrap();
         assert_eq!(
             updated.as_str(),
             "https://example.com/search?q=hellotest1234&page=1"
         );
+        assert_eq!(idx, 0);
+        assert_eq!(value, "hellotest1234");
     }
 
     #[test]
     fn returns_none_when_parameter_missing() {
         let url = Url::parse("https://example.com/search?q=hello").unwrap();
         assert!(append_param_suffix(&url, "missing", "test1234").is_none());
+    }
+
+    #[test]
+    fn matches_modified_occurrence_and_rejects_unchanged_duplicate() {
+        let base = Url::parse("https://example.com/search?q=foo&q=bar").unwrap();
+        let (updated, idx, expected) = append_param_suffix(&base, "q", "test1234").unwrap();
+
+        let body_with_modified = "<html><body>footest1234</body></html>";
+        assert_eq!(
+            match_reflected_params(&updated, body_with_modified, Some((idx, &expected))),
+            vec!["q"]
+        );
+
+        let body_with_only_duplicate = "<html><body>bar</body></html>";
+        assert!(
+            match_reflected_params(&updated, body_with_only_duplicate, Some((idx, &expected)))
+                .is_empty()
+        );
     }
 }
