@@ -39,7 +39,7 @@ mod tests {
         let line = format_finding("https://example.com/?q=1", "q", &['"', '<', '>']);
         assert_eq!(
             line,
-            "URL: https://example.com/?q=1 Param: [ q ] Unfiltered: [ \" < > ]"
+            "URL: https://example.com/?q=1 PARAM: [ q ] UNFILTERED: [ \" < > ]"
         );
     }
 }
